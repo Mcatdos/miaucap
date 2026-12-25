@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MiauCap
+GenericName=Capturadora HDMI
+Comment=Manda tu capturadora HDMI USB a Discord
+Exec=miaucap
+Icon=miaucap
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=hdmi;capturadora;discord;webcam;
+StartupWMClass=miaucap

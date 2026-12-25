@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#22c7e8"/>
+      <stop offset="0.5" stop-color="#3f6df0"/>
+      <stop offset="1" stop-color="#7a3bf0"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <!-- cable HDMI, sale de la boca -->
+  <path d="M128 190 V250" stroke="#1c1830" stroke-width="18"/>
+  <!-- cabeza con orejas -->
+  <path d="M54 110 L60 48 Q62 36 72 43 L108 70 Q128 66 148 70 L184 43 Q194 36 196 48 L202 110 Q210 126 210 142 Q210 202 128 202 Q46 202 46 142 Q46 126 54 110 Z" fill="#fff4fb"/>
+  <path d="M70 58 L94 77 L68 97 Z" fill="#ff9ccb"/>
+  <path d="M186 58 L162 77 L188 97 Z" fill="#ff9ccb"/>
+  <!-- ojos: lentes de cámara -->
+  <circle cx="90" cy="124" r="18" fill="#1c1830"/>
+  <circle cx="90" cy="124" r="10" fill="#3fa9ff"/>
+  <circle cx="96" cy="117" r="5" fill="#ffffff"/>
+  <circle cx="166" cy="124" r="18" fill="#1c1830"/>
+  <circle cx="166" cy="124" r="10" fill="#3fa9ff"/>
+  <circle cx="172" cy="117" r="5" fill="#ffffff"/>
+  <!-- nariz -->
+  <path d="M121 140 H135 L128 148 Z" fill="#ff7fb8" stroke="#ff7fb8" stroke-width="3" stroke-linejoin="round"/>
+  <!-- boca: puerto HDMI -->
+  <path d="M98 157 H158 V172 L148 184 H108 L98 172 Z" fill="#1c1830" stroke="#1c1830" stroke-width="6" stroke-linejoin="round"/>
+  <rect x="108" y="164" width="40" height="7" rx="2" fill="#ffd257"/>
+  <!-- bigotes -->
+  <g stroke="#1c1830" stroke-width="4" stroke-linecap="round">
+    <path d="M76 154 L36 148 M76 165 L38 170 M180 154 L220 148 M180 165 L218 170"/>
+  </g>
+  <!-- punto de grabación -->
+  <circle cx="214" cy="42" r="13" fill="#ff4058" stroke="#ffffff" stroke-width="4"/>
+</svg>
