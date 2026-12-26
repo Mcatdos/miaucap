@@ -1247,20 +1247,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "miaucap"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "gstreamer",
- "gstreamer-app",
- "gstreamer-video",
- "libc",
- "serde",
- "serde_json",
- "v4l",
-]
-
-[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1624,6 +1610,20 @@ dependencies = [
  "log",
  "objc",
  "paste",
+]
+
+[[package]]
+name = "miaucap"
+version = "0.1.1"
+dependencies = [
+ "eframe",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-video",
+ "libc",
+ "serde",
+ "serde_json",
+ "v4l",
 ]
 
 [[package]]

@@ -13,8 +13,8 @@ fn is_169(m: &devices::Mode) -> bool {
 }
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions, ViewportBuilder, ViewportCommand, ViewportId};
@@ -82,6 +82,71 @@ fn save_settings(s: &Settings) {
     }
 }
 
+/// Textura del video, compartida por la ventana principal y la de transmisión.
+#[derive(Default)]
+struct Video(Mutex<VideoTex>);
+
+#[derive(Default)]
+struct VideoTex {
+    tex: Option<TextureHandle>,
+    /// Imagen del cuadro anterior: cuando egui la suelta, su búfer se reutiliza.
+    last: Option<Arc<egui::ColorImage>>,
+}
+
+impl Video {
+    /// Sube a la gráfica el cuadro nuevo, si hay.
+    fn update(&self, shared: &Shared, ctx: &egui::Context) {
+        let mut v = self.0.lock().unwrap();
+        let img = {
+            let mut p = shared.preview.lock().unwrap();
+            if !p.fresh {
+                return;
+            }
+            p.fresh = false;
+            let spare = v.last.take().and_then(|a| Arc::try_unwrap(a).ok()).map(|i| i.pixels).unwrap_or_default();
+            Arc::new(egui::ColorImage { size: [p.w, p.h], pixels: std::mem::replace(&mut p.pixels, spare) })
+        };
+        match &mut v.tex {
+            Some(t) => t.set(img.clone(), TextureOptions::LINEAR),
+            None => v.tex = Some(ctx.load_texture("captura", img.clone(), TextureOptions::LINEAR)),
+        }
+        v.last = Some(img);
+    }
+
+    /// Suelta la textura y los búferes (hasta unos 30 MB en 1080p).
+    fn clear(&self, shared: &Shared) {
+        *self.0.lock().unwrap() = VideoTex::default();
+        *shared.preview.lock().unwrap() = engine::Preview::default();
+    }
+
+    fn draw(&self, ui: &mut egui::Ui, placeholder: &str) {
+        let avail = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(avail, 6.0, Color32::from_rgb(8, 8, 12));
+        if let Some(t) = &self.0.lock().unwrap().tex {
+            let [w, h] = t.size();
+            let ar = w as f32 / h as f32;
+            let mut size = avail.size();
+            if size.x / size.y > ar {
+                size.x = size.y * ar;
+            } else {
+                size.y = size.x / ar;
+            }
+            let rect = egui::Rect::from_center_size(avail.center(), size);
+            ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        } else {
+            ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, placeholder, egui::FontId::proportional(16.0), Color32::from_gray(110));
+        }
+        ui.allocate_rect(avail, egui::Sense::hover());
+    }
+}
+
+/// Estado de la ventana de transmisión, que se dibuja por su cuenta.
+#[derive(Default)]
+struct Tx {
+    open: AtomicBool,
+    fullscreen: AtomicBool,
+}
+
 struct App {
     s: Settings,
     caps: Vec<devices::CaptureDev>,
@@ -91,17 +156,17 @@ struct App {
     sel_loop: usize,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
-    tex: Option<TextureHandle>,
-    tex_size: [usize; 2],
+    video: Arc<Video>,
     icon: Arc<egui::IconData>,
     logo: TextureHandle,
     router: audio::Router,
-    tx_open: bool,
-    tx_fullscreen: bool,
+    tx: Arc<Tx>,
+    /// Resultado pendiente de «Crear cámara virtual».
+    creating: Option<mpsc::Receiver<Result<(), String>>>,
     msg: Option<(String, bool)>,
     cap_vol: u32,
     gpu_ok: bool,
-    guard_src: Arc<std::sync::Mutex<String>>,
+    mic_guard: Arc<audio::MicGuard>,
 }
 
 impl App {
@@ -123,14 +188,13 @@ impl App {
             sel_loop: 0,
             shared: Shared::new(),
             worker: None,
-            tex: None,
-            tex_size: [0, 0],
+            video: Arc::default(),
             router: audio::Router::default(),
-            tx_open: false,
-            tx_fullscreen: false,
+            tx: Arc::default(),
+            creating: None,
             msg: None,
             cap_vol: 100,
-            guard_src: audio::spawn_default_source_guard(),
+            mic_guard: audio::MicGuard::spawn(),
             gpu_ok: engine::available_backends().into_iter().any(|b| b != engine::Backend::Cpu),
         };
         app.refresh();
@@ -156,7 +220,14 @@ impl App {
                 }
             }
         }
+        self.read_volume();
         self.fix_mode();
+    }
+
+    fn read_volume(&mut self) {
+        if let Some(v) = audio::source_volume(&self.s.audio_source) {
+            self.cap_vol = v;
+        }
     }
 
     /// Asegura que formato/resolución/fps existan en la capturadora elegida.
@@ -181,8 +252,8 @@ impl App {
             }
         }
         if let Some(m) = self.current_mode() {
-            if !m.fps.contains(&self.s.fps) {
-                self.s.fps = *m.fps.iter().find(|&&f| f <= 60).unwrap_or(&m.fps[0]);
+            if !m.fps.iter().any(|f| f.round() == self.s.fps) {
+                self.s.fps = m.fps.iter().find(|f| f.round() <= 60).unwrap_or(&m.fps[0]).round();
             }
         }
     }
@@ -198,22 +269,32 @@ impl App {
 
     fn start(&mut self, ctx: &egui::Context) {
         self.stop();
+        // Al reconectarla puede volver con otro número de /dev/video.
+        if self.caps.get(self.sel_cap).is_none_or(|c| !c.path.exists()) {
+            self.refresh();
+        }
         let Some(c) = self.caps.get(self.sel_cap) else {
+            self.stop_all(ctx);
             self.msg = Some(("No se encontró ninguna capturadora. Conéctala y pulsa ⟳.".into(), true));
             return;
         };
-        let mut f = [0u8; 4];
-        f.copy_from_slice(&self.s.fourcc.as_bytes()[..4]);
+        let Some((fourcc, fps)) =
+            self.current_mode().and_then(|m| Some((m.fourcc, *m.fps.iter().find(|f| f.round() == self.s.fps)?)))
+        else {
+            self.stop_all(ctx);
+            self.msg = Some(("La capturadora no ofrece ese formato. Elige otra resolución.".into(), true));
+            return;
+        };
         let cam_out = if self.s.cam_enabled {
             self.loops.get(self.sel_loop).map(|l| (l.path.clone(), self.s.cam_mode))
         } else {
             None
         };
-        let cfg = EngineConfig { input: c.path.clone(), fourcc: f, w: self.s.w, h: self.s.h, fps: self.s.fps, cam_out, decoder: self.s.decoder };
-        self.shared.want_preview.store(self.s.preview || self.tx_open, Ordering::Relaxed);
+        let cfg = EngineConfig { input: c.path.clone(), fourcc, w: self.s.w, h: self.s.h, fps, cam_out, decoder: self.s.decoder };
+        self.shared.want_preview.store(self.s.preview || self.tx.open.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.msg = None; // antes de apply_audio, que puede dejar un error aquí
         self.worker = Some(engine::spawn(cfg, self.shared.clone(), ctx.clone()));
         self.apply_audio();
-        self.msg = None;
         save_settings(&self.s);
     }
 
@@ -224,51 +305,65 @@ impl App {
         }
     }
 
+    /// Detiene y suelta todo: audio, textura y búferes.
+    fn stop_all(&mut self, ctx: &egui::Context) {
+        self.stop();
+        self.router.shutdown();
+        self.video.clear(&self.shared);
+        ctx.request_repaint_of(engine::tx_viewport());
+    }
+
+    fn set_tx(&mut self, ctx: &egui::Context, open: bool) {
+        self.tx.open.store(open, Ordering::Relaxed);
+        self.tx.fullscreen.store(false, Ordering::Relaxed);
+        self.shared.tx_size.store(0, Ordering::Relaxed);
+        ctx.request_repaint();
+    }
+
+    /// Opción 2: ventana limpia para compartir en Discord. Es una ventana «diferida»: cada cuadro
+    /// la redibuja solo a ella, sin volver a calcular ni pintar el panel de controles.
+    fn show_tx(&self, ctx: &egui::Context) {
+        let (tx, video, shared) = (self.tx.clone(), self.video.clone(), self.shared.clone());
+        ctx.show_viewport_deferred(
+            engine::tx_viewport(),
+            ViewportBuilder::default()
+                .with_title("MiauCap Transmisión")
+                .with_app_id("miaucap-transmision")
+                .with_icon(self.icon.clone())
+                .with_inner_size([self.s.w.max(640) as f32 * 0.75, self.s.h.max(360) as f32 * 0.75]),
+            move |ctx, _class| {
+                // Tamaño real de la ventana en píxeles: la GPU escala el video exactamente a eso.
+                // (`inner_rect` no existe en Wayland y hacía que siempre se mandara a tamaño completo.)
+                let size = ctx.screen_rect().size() * ctx.pixels_per_point();
+                shared.tx_size.store(((size.x.round() as u64) << 32) | size.y.round() as u64, Ordering::Relaxed);
+                video.update(&shared, ctx);
+                let fs = tx.fullscreen.load(Ordering::Relaxed);
+                let mut toggle_fs = fs && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ctx, |ui| {
+                    let r = ui.available_rect_before_wrap();
+                    video.draw(ui, "Esperando señal…");
+                    toggle_fs |= ui.interact(r, ui.id().with("tx"), egui::Sense::click()).double_clicked();
+                });
+                if toggle_fs {
+                    tx.fullscreen.store(!fs, Ordering::Relaxed);
+                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fs));
+                }
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    tx.open.store(false, Ordering::Relaxed);
+                    tx.fullscreen.store(false, Ordering::Relaxed);
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                }
+            },
+        );
+    }
+
     fn apply_audio(&mut self) {
         let src = (!self.s.audio_source.is_empty()).then(|| self.s.audio_source.clone());
         let mon = if self.s.monitor { src.as_deref() } else { None };
         if let Err(e) = self.router.set_monitor(mon, self.s.latency_ms) {
             self.msg = Some((format!("Audio (escuchar): {e}"), true));
         }
-        *self.guard_src.lock().unwrap() = src.clone().unwrap_or_default();
-    }
-
-    fn update_texture(&mut self, ctx: &egui::Context) {
-        let mut p = self.shared.preview.lock().unwrap();
-        if !p.fresh {
-            return;
-        }
-        p.fresh = false;
-        let size = [p.w, p.h];
-        let img = egui::ColorImage { size, pixels: std::mem::take(&mut p.pixels) };
-        drop(p);
-        match &mut self.tex {
-            Some(t) => t.set(img, TextureOptions::LINEAR),
-            None => self.tex = Some(ctx.load_texture("captura", img, TextureOptions::LINEAR)),
-        }
-        self.tex_size = size;
-    }
-
-    fn draw_video(&self, ui: &mut egui::Ui, placeholder: &str) {
-        let avail = ui.available_rect_before_wrap();
-        ui.painter().rect_filled(avail, 6.0, Color32::from_rgb(8, 8, 12));
-        if let (Some(t), true) = (&self.tex, self.running()) {
-            let [w, h] = self.tex_size;
-            if w > 0 && h > 0 {
-                let ar = w as f32 / h as f32;
-                let mut size = avail.size();
-                if size.x / size.y > ar {
-                    size.x = size.y * ar;
-                } else {
-                    size.y = size.x / ar;
-                }
-                let rect = egui::Rect::from_center_size(avail.center(), size);
-                ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-            }
-        } else {
-            ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, placeholder, egui::FontId::proportional(16.0), Color32::from_gray(110));
-        }
-        ui.allocate_rect(avail, egui::Sense::hover());
+        self.mic_guard.set_capture(src.as_deref().unwrap_or_default());
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -326,7 +421,7 @@ impl App {
                 });
                 let fps_list = self.current_mode().map(|m| m.fps.clone()).unwrap_or_default();
                 egui::ComboBox::from_id_salt("fps").width(70.0).selected_text(format!("{} fps", self.s.fps)).show_ui(ui, |ui| {
-                    for f in fps_list {
+                    for f in fps_list.iter().map(|f| f.round()) {
                         ui.selectable_value(&mut self.s.fps, f, format!("{f} fps"));
                     }
                 });
@@ -341,8 +436,7 @@ impl App {
         let (txt, col) = if running { ("Detener", Color32::from_rgb(200, 70, 80)) } else { ("▶  Iniciar", Color32::from_rgb(70, 150, 255)) };
         if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(RichText::new(txt).size(16.0).color(Color32::WHITE)).fill(col)).clicked() {
             if running {
-                self.stop();
-                self.router.shutdown();
+                self.stop_all(ctx);
             } else {
                 self.start(ctx);
             }
@@ -356,20 +450,20 @@ impl App {
         }
         if self.loops.is_empty() {
             ui.colored_label(Color32::from_rgb(240, 170, 80), "No existe la cámara virtual todavía.");
-            if ui.button("➕  Crear cámara virtual «MiauCap Cam»").on_hover_text("Pide tu contraseña (pkexec) y carga v4l2loopback").clicked() {
-                let was = running;
-                self.stop();
-                match devices::create_virtual_cam() {
-                    Ok(()) => {
+            let idle = self.creating.is_none();
+            if ui.add_enabled(idle, egui::Button::new("➕  Crear cámara virtual «MiauCap Cam»")).on_hover_text("Pide tu contraseña (pkexec) y carga v4l2loopback").clicked() {
+                // En otro hilo: la ventana (y la transmisión) no se congelan mientras escribes la contraseña.
+                let (send, recv) = mpsc::channel();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let r = devices::create_virtual_cam();
+                    if r.is_ok() {
                         std::thread::sleep(std::time::Duration::from_millis(400));
-                        self.refresh();
-                        self.msg = Some(("Cámara virtual creada.".into(), false));
-                        if was {
-                            self.start(ctx);
-                        }
                     }
-                    Err(e) => self.msg = Some((e, true)),
-                }
+                    let _ = send.send(r);
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                });
+                self.creating = Some(recv);
             }
         } else {
             let names: Vec<String> = self.loops.iter().map(|l| format!("{} ({})", l.name, l.path.display())).collect();
@@ -398,9 +492,10 @@ impl App {
         // ── Opción 2: Transmisión ─────────────────
         ui.add_space(10.0);
         section(ui, "🖥  Opción 2 · Ventana para transmitir");
-        let lbl = if self.tx_open { "Cerrar ventana de transmisión" } else { "Abrir ventana de transmisión" };
+        let tx_open = self.tx.open.load(Ordering::Relaxed);
+        let lbl = if tx_open { "Cerrar ventana de transmisión" } else { "Abrir ventana de transmisión" };
         if ui.add_sized([ui.available_width(), 28.0], egui::Button::new(lbl)).clicked() {
-            self.tx_open = !self.tx_open;
+            self.set_tx(ctx, !tx_open);
         }
         ui.small("Discord › Compartir pantalla › Ventanas › «MiauCap Transmisión». Doble clic en ella = pantalla completa. Se ve a la calidad completa de la capturadora.");
 
@@ -421,11 +516,12 @@ impl App {
             });
             if before != self.s.audio_source {
                 audio_changed = true;
+                self.read_volume();
             }
             if !self.s.audio_source.is_empty() {
                 ui.horizontal(|ui| {
                     ui.label("Volumen:");
-                    if ui.add(egui::Slider::new(&mut self.cap_vol, 0..=150).suffix("%")).drag_stopped() {
+                    if slider_done(&ui.add(egui::Slider::new(&mut self.cap_vol, 0..=150).suffix("%"))) {
                         audio::set_source_volume(&self.s.audio_source, self.cap_vol);
                     }
                 });
@@ -434,7 +530,7 @@ impl App {
             ui.small("El audio solo sale por tus audífonos/bocinas. La app no crea micrófonos virtuales, y si tu sistema intenta usar la capturadora como micrófono, la app lo regresa a tu micro real.");
             ui.horizontal(|ui| {
                 ui.label("Latencia:");
-                if ui.add(egui::Slider::new(&mut self.s.latency_ms, 10..=200).suffix(" ms")).drag_stopped() {
+                if slider_done(&ui.add(egui::Slider::new(&mut self.s.latency_ms, 10..=200).suffix(" ms"))) {
                     audio_changed = true;
                 }
             });
@@ -495,6 +591,11 @@ impl App {
     }
 }
 
+/// Se soltó el control, o se terminó de escribir el número a mano (o con flechas).
+fn slider_done(r: &egui::Response) -> bool {
+    r.drag_stopped() || r.lost_focus()
+}
+
 fn section(ui: &mut egui::Ui, t: &str) {
     ui.label(RichText::new(t).strong().color(Color32::from_rgb(150, 190, 255)));
     ui.separator();
@@ -515,10 +616,30 @@ fn style(ctx: &egui::Context) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        let want = (self.s.preview && !minimized) || self.tx_open;
+        // El motor murió solo (cable desconectado): soltar audio, textura y búferes.
+        if self.worker.as_ref().is_some_and(|w| w.is_finished()) {
+            self.stop_all(ctx);
+        }
+        if let Some(r) = self.creating.as_ref().and_then(|c| c.try_recv().ok()) {
+            self.creating = None;
+            match r {
+                Ok(()) => {
+                    self.refresh();
+                    if self.running() {
+                        self.start(ctx);
+                    }
+                    self.msg = Some(("Cámara virtual creada.".into(), false));
+                }
+                Err(e) => self.msg = Some((e, true)),
+            }
+        }
+        let tx_open = self.tx.open.load(Ordering::Relaxed);
+        let want = (self.s.preview && !minimized) || tx_open;
         self.shared.want_preview.store(want, Ordering::Relaxed);
-        self.shared.full_preview.store(self.tx_open, Ordering::Relaxed);
-        self.update_texture(ctx);
+        self.shared.full_preview.store(tx_open, Ordering::Relaxed);
+        if !tx_open {
+            self.video.update(&self.shared, ctx);
+        }
 
         egui::SidePanel::left("panel").resizable(false).exact_width(330.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui, ctx));
@@ -556,61 +677,19 @@ impl eframe::App for App {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            if self.tx_open {
+            if tx_open {
                 ui.centered_and_justified(|ui| {
                     ui.label(RichText::new("📡  Transmitiendo\nVista previa apagada para no gastar recursos.\nEl video está en la ventana «MiauCap Transmisión».").size(16.0).color(Color32::from_gray(150)))
                 });
             } else if self.s.preview {
-                self.draw_video(ui, "Pulsa ▶ Iniciar");
+                self.video.draw(ui, "Pulsa ▶ Iniciar");
             } else {
                 ui.centered_and_justified(|ui| ui.label("Vista previa apagada (ahorra CPU)"));
             }
         });
 
-        // Opción 2: ventana limpia para compartir en Discord
-        if self.tx_open {
-            let fs = self.tx_fullscreen;
-            let mut close = false;
-            let mut toggle_fs = false;
-            let shared = self.shared.clone();
-            ctx.show_viewport_immediate(
-                ViewportId::from_hash_of("miaucap_tx"),
-                ViewportBuilder::default()
-                    .with_title("MiauCap Transmisión")
-                    .with_app_id("miaucap-transmision")
-                    .with_icon(self.icon.clone())
-                    .with_inner_size([self.s.w.max(640) as f32 * 0.75, self.s.h.max(360) as f32 * 0.75]),
-                |ctx, _class| {
-                    // Tamaño real de la ventana en píxeles: la GPU escala el video exactamente a eso.
-                    if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
-                        let ppp = ctx.pixels_per_point();
-                        let (w, h) = ((r.width() * ppp) as u64, (r.height() * ppp) as u64);
-                        shared.tx_size.store((w << 32) | h, Ordering::Relaxed);
-                    }
-                    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ctx, |ui| {
-                        let r = ui.available_rect_before_wrap();
-                        self.draw_video(ui, "Esperando señal…");
-                        let resp = ui.interact(r, ui.id().with("tx"), egui::Sense::click());
-                        if resp.double_clicked() {
-                            toggle_fs = true;
-                        }
-                    });
-                    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && fs {
-                        toggle_fs = true;
-                    }
-                    if ctx.input(|i| i.viewport().close_requested()) {
-                        close = true;
-                    }
-                },
-            );
-            if toggle_fs {
-                self.tx_fullscreen = !self.tx_fullscreen;
-                ctx.send_viewport_cmd_to(ViewportId::from_hash_of("miaucap_tx"), ViewportCommand::Fullscreen(self.tx_fullscreen));
-            }
-            if close {
-                self.tx_open = false;
-                self.tx_fullscreen = false;
-            }
+        if self.tx.open.load(Ordering::Relaxed) {
+            self.show_tx(ctx);
         }
     }
 

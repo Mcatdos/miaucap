@@ -13,11 +13,19 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use eframe::egui::Color32;
+use eframe::egui::{Color32, ViewportId};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
+use gstreamer_video::VideoFrameExt;
+
+use crate::devices::Fps;
+
+/// Identificador de la ventana de transmisión.
+pub fn tx_viewport() -> ViewportId {
+    ViewportId::from_hash_of("miaucap_tx")
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum CamMode {
@@ -106,7 +114,7 @@ pub struct EngineConfig {
     pub fourcc: [u8; 4],
     pub w: u32,
     pub h: u32,
-    pub fps: u32,
+    pub fps: Fps,
     pub cam_out: Option<(PathBuf, CamMode)>,
     pub decoder: DecoderPref,
 }
@@ -122,7 +130,6 @@ pub struct Preview {
 #[derive(Default, Clone)]
 pub struct Stats {
     pub fps: f32,
-    pub frames: u64,
     pub info: String,
     pub backend: Option<Backend>,
     pub cam_ok: bool,
@@ -161,12 +168,12 @@ impl Shared {
 const PANEL_MAX_W: u32 = 960;
 
 /// Tamaño que cabe en la ventana conservando la proporción de la captura (la GPU escala).
-/// Nunca más grande que la captura; redondeado a múltiplos de 8 para que no cambie a cada píxel.
+/// Nunca más grande que la captura; ancho en múltiplos de 16 para que no cambie a cada píxel.
 fn fit_window(w: u32, h: u32, ww: u32, wh: u32) -> (u32, u32) {
     if ww < 16 || wh < 16 {
         return (w, h);
     }
-    let (mut ow, mut oh) = if ww as u64 * h as u64 > wh as u64 * w as u64 {
+    let (ow, oh) = if ww as u64 * h as u64 > wh as u64 * w as u64 {
         ((wh as u64 * w as u64 / h as u64) as u32, wh)
     } else {
         (ww, (ww as u64 * h as u64 / w as u64) as u32)
@@ -174,13 +181,21 @@ fn fit_window(w: u32, h: u32, ww: u32, wh: u32) -> (u32, u32) {
     if ow >= w || oh >= h {
         return (w, h);
     }
-    ow = (ow / 8 * 8).max(16);
-    oh = (oh / 8 * 8).max(16);
+    // El alto sale del ancho ya redondeado; redondear los dos por separado deformaba la imagen.
+    let ow = (ow / 16 * 16).max(16);
+    let oh = ((ow as u64 * h as u64 / w as u64) as u32 & !1).max(2);
     (ow, oh)
 }
 
-fn preview_size(w: u32, h: u32, full: bool) -> (u32, u32) {
-    if full || w <= PANEL_MAX_W {
+/// Límite de cuadros de la vista. El panel va a 30; la transmisión, sin límite.
+/// Solo se limita si la fuente es más rápida: con un tope igual a los fps de la fuente,
+/// `videorate` tiraba cuadros buenos cada vez que uno llegaba unos ms antes (tirones).
+fn preview_rate(fps: Fps, full: bool) -> i32 {
+    if full || fps.round() <= 30 { i32::MAX } else { 30 }
+}
+
+fn preview_size(w: u32, h: u32) -> (u32, u32) {
+    if w <= PANEL_MAX_W {
         (w, h)
     } else {
         let ph = (h as u64 * PANEL_MAX_W as u64 / w as u64) as u32 & !1;
@@ -188,9 +203,11 @@ fn preview_size(w: u32, h: u32, full: bool) -> (u32, u32) {
     }
 }
 
+/// BGRA fijo: si se deja elegir, `vapostproc` toma BGRx, que en Intel pasa por otra unidad de la
+/// GPU, cuesta más CPU al traerlo a memoria y duplica el retraso (13.7 ms contra 6.4 ms en 1440x810).
 fn preview_caps(w: u32, h: u32) -> gst::Caps {
     gst::Caps::builder("video/x-raw")
-        .field("format", gst::List::new(["RGBA", "RGBx", "BGRA", "BGRx"]))
+        .field("format", "BGRA")
         .field("width", w as i32)
         .field("height", h as i32)
         .build()
@@ -198,11 +215,11 @@ fn preview_caps(w: u32, h: u32) -> gst::Caps {
 
 fn build_desc(cfg: &EngineConfig, be: Backend, preview: bool) -> String {
     let mjpg = &cfg.fourcc == b"MJPG";
-    let (w, h, f) = (cfg.w, cfg.h, cfg.fps);
+    let (w, h, f) = (cfg.w, cfg.h, format!("{}/{}", cfg.fps.num, cfg.fps.den));
     let src_caps = if mjpg {
-        format!("image/jpeg,width={w},height={h},framerate={f}/1")
+        format!("image/jpeg,width={w},height={h},framerate={f}")
     } else {
-        format!("video/x-raw,format=YUY2,width={w},height={h},framerate={f}/1")
+        format!("video/x-raw,format=YUY2,width={w},height={h},framerate={f}")
     };
     let q = "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream";
     let mut d = format!(
@@ -210,7 +227,7 @@ fn build_desc(cfg: &EngineConfig, be: Backend, preview: bool) -> String {
         cfg.input.display()
     );
 
-    let sink = |dev: &PathBuf| format!("v4l2sink device=\"{}\" sync=false async=false qos=false", dev.display());
+    let sink = |dev: &PathBuf| format!("v4l2sink name=cam device=\"{}\" sync=false async=false qos=false", dev.display());
 
     let mut decoded_tee = false;
     match &cfg.cam_out {
@@ -235,17 +252,18 @@ fn build_desc(cfg: &EngineConfig, be: Backend, preview: bool) -> String {
     }
 
     if preview {
-        let (pw, ph) = preview_size(w, h, false);
+        let (pw, ph) = preview_size(w, h);
+        let rate = format!("valve name=pvalve drop=false ! videorate name=prate drop-only=true max-rate={}", preview_rate(cfg.fps, false));
         let head = if decoded_tee {
-            format!(" dt. ! {q} ! valve name=pvalve drop=false ! videorate name=prate drop-only=true max-rate=30 ! ")
+            format!(" dt. ! {q} ! {rate} ! ")
         } else if mjpg {
-            format!(" st. ! {q} ! valve name=pvalve drop=false ! videorate name=prate drop-only=true max-rate=30 ! {} ! ", be.dec())
+            format!(" st. ! {q} ! {rate} ! {} ! ", be.dec())
         } else {
-            format!(" st. ! {q} ! valve name=pvalve drop=false ! videorate name=prate drop-only=true max-rate=30 ! ")
+            format!(" st. ! {q} ! {rate} ! ")
         };
         d += &head;
         d += &format!(
-            "{} ! capsfilter name=pcaps caps=\"video/x-raw,format=(string){{RGBA,RGBx,BGRA,BGRx}},width={pw},height={ph}\" ! appsink name=prev sync=false drop=true max-buffers=1 enable-last-sample=false ",
+            "{} ! capsfilter name=pcaps caps=\"video/x-raw,format=BGRA,width={pw},height={ph}\" ! appsink name=prev sync=false drop=true max-buffers=1 enable-last-sample=false ",
             be.conv()
         );
     }
@@ -268,12 +286,12 @@ pub fn spawn(cfg: EngineConfig, sh: Arc<Shared>, ctx: eframe::egui::Context) -> 
                     Some("No hay VA-API: instala intel-media-driver y gst-plugins-bad. Usando CPU.".into());
             }
             order.dedup();
-            let mut result = Err(String::new());
+            let mut result = Ok(());
             for (i, be) in order.iter().enumerate() {
                 let last = i + 1 == order.len();
-                result = run(&cfg, *be, &sh, &ctx, !last);
+                result = run(&cfg, *be, &sh, &ctx);
                 match &result {
-                    Err(e) if !last && !sh.stop.load(Ordering::Relaxed) => {
+                    Err(Fail::Retry(e)) if !last && !sh.stop.load(Ordering::Relaxed) => {
                         sh.stats.lock().unwrap().note = Some(format!("{} falló ({e}); probando {}", be.label(), order[i + 1].label()));
                     }
                     _ => break,
@@ -281,24 +299,66 @@ pub fn spawn(cfg: EngineConfig, sh: Arc<Shared>, ctx: eframe::egui::Context) -> 
             }
             let mut st = sh.stats.lock().unwrap();
             st.running = false;
-            if let Err(e) = result {
-                if !e.is_empty() {
-                    st.error = Some(e);
-                }
+            if let Err(Fail::Retry(e) | Fail::Fatal(e)) = result {
+                st.error = Some(friendly(&e));
             }
             drop(st);
-            ctx.request_repaint();
+            // glibc se queda con los búferes de video ya liberados (más de 100 MB tras varios
+            // reinicios); esto se los devuelve al sistema.
+            unsafe { libc::malloc_trim(0) };
+            ctx.request_repaint_of(ViewportId::ROOT);
+            ctx.request_repaint_of(tx_viewport());
         })
         .expect("hilo del motor")
 }
 
-/// Corre el pipeline. Si `can_fallback` y falla en los primeros segundos, regresa Err para probar otro backend.
-fn run(cfg: &EngineConfig, be: Backend, sh: &Arc<Shared>, ctx: &eframe::egui::Context, can_fallback: bool) -> Result<(), String> {
+/// Conexión con la gráfica, reutilizada entre arranques. Si cada pipeline abre la suya, sus
+/// elementos compiten por crearla y GStreamer a veces pierde una (descriptor y memoria de GPU).
+static VA_DISPLAY: Mutex<Option<gst::Context>> = Mutex::new(None);
+
+/// Motivo por el que terminó el pipeline.
+enum Fail {
+    /// Falló al arrancar: puede servir otro decodificador.
+    Retry(String),
+    /// Otro decodificador no lo arregla (capturadora ocupada o desconectada).
+    Fatal(String),
+}
+
+/// Apaga el pipeline pase lo que pase. Soltarlo sin pasar a Null deja abiertos
+/// la capturadora, los hilos y la memoria de la gráfica.
+struct PipelineGuard(gst::Pipeline);
+
+impl Drop for PipelineGuard {
+    fn drop(&mut self) {
+        let _ = self.0.set_state(gst::State::Null);
+    }
+}
+
+fn error_text(e: &gst::message::Error) -> String {
+    format!("{}{}", e.error(), e.src().map(|s| format!(" [{}]", s.name())).unwrap_or_default())
+}
+
+/// ¿El error es de la capturadora misma y no del decodificador?
+fn is_device_error(e: &gst::message::Error) -> bool {
+    let e = e.error();
+    [gst::ResourceError::Busy, gst::ResourceError::NotFound, gst::ResourceError::OpenRead, gst::ResourceError::OpenReadWrite]
+        .iter()
+        .any(|k| e.matches(*k))
+}
+
+/// Corre el pipeline hasta que se detenga o falle.
+fn run(cfg: &EngineConfig, be: Backend, sh: &Arc<Shared>, ctx: &eframe::egui::Context) -> Result<(), Fail> {
     let desc = build_desc(cfg, be, true);
     let pipeline = gst::parse::launch(&desc)
-        .map_err(|e| format!("pipeline: {e}"))?
+        .map_err(|e| Fail::Retry(format!("pipeline: {e}")))?
         .downcast::<gst::Pipeline>()
-        .map_err(|_| "no es pipeline".to_string())?;
+        .map_err(|_| Fail::Fatal("no es pipeline".into()))?;
+    let guard = PipelineGuard(pipeline.clone());
+    let bus = pipeline.bus().expect("bus");
+
+    if let Some(c) = &*VA_DISPLAY.lock().unwrap() {
+        pipeline.set_context(c);
+    }
 
     let valve = pipeline.by_name("pvalve");
     let pcaps = pipeline.by_name("pcaps");
@@ -315,12 +375,20 @@ fn run(cfg: &EngineConfig, be: Backend, sh: &Arc<Shared>, ctx: &eframe::egui::Co
         });
     }
 
-    pipeline.set_state(gst::State::Playing).map_err(|e| format!("no arrancó: {e}"))?;
+    if let Err(e) = pipeline.set_state(gst::State::Playing) {
+        // El motivo real (ocupada, desconectada…) viene en el bus, no en `e`.
+        let msg = bus.pop_filtered(&[gst::MessageType::Error]);
+        return Err(match msg.as_ref().map(|m| m.view()) {
+            Some(gst::MessageView::Error(m)) if is_device_error(m) => Fail::Fatal(error_text(m)),
+            Some(gst::MessageView::Error(m)) => Fail::Retry(error_text(m)),
+            _ => Fail::Retry(format!("no arrancó: {e}")),
+        });
+    }
     {
         let mut st = sh.stats.lock().unwrap();
         st.backend = Some(be);
         st.cam_ok = cfg.cam_out.is_some();
-        st.info = format!("{}x{} {} @ {}", cfg.w, cfg.h, crate::devices::fourcc_str(&cfg.fourcc), cfg.fps);
+        st.info = format!("{}x{} {} @ {}", cfg.w, cfg.h, crate::devices::fourcc_str(&cfg.fourcc), cfg.fps.round());
     }
 
     // Hilo que saca cuadros del appsink y los deja listos para la textura.
@@ -335,6 +403,9 @@ fn run(cfg: &EngineConfig, be: Backend, sh: &Arc<Shared>, ctx: &eframe::egui::Co
             .spawn(move || {
                 let mut lat_acc = 0.0f32;
                 let mut lat_n = 0u32;
+                // Se llena sin tener el candado y luego se intercambia: la interfaz nunca espera
+                // la copia, y los búferes se reutilizan en vez de pedir hasta 8 MB por cuadro.
+                let mut out: Vec<Color32> = Vec::new();
                 while !quitp.load(Ordering::Relaxed) {
                     let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(200)) else {
                         if sink.is_eos() {
@@ -343,7 +414,34 @@ fn run(cfg: &EngineConfig, be: Backend, sh: &Arc<Shared>, ctx: &eframe::egui::Co
                         continue;
                     };
                     let (Some(buf), Some(caps)) = (sample.buffer(), sample.caps()) else { continue };
-                    // Retraso interno: desde que el cuadro salió de la capturadora hasta ahora.
+                    let Ok(info) = gst_video::VideoInfo::from_caps(caps) else { continue };
+                    // VideoFrameRef respeta el ancho de línea real del búfer (la GPU puede alinearlo).
+                    let Ok(frame) = gst_video::VideoFrameRef::from_buffer_ref_readable(buf, &info) else { continue };
+                    let (w, h) = (info.width() as usize, info.height() as usize);
+                    let stride = frame.plane_stride()[0] as usize;
+                    let Ok(data) = frame.plane_data(0) else { continue };
+                    out.clear();
+                    if out.capacity() > w * h * 2 {
+                        out = Vec::new(); // venía de un tamaño mucho mayor: no retener esa memoria
+                    }
+                    out.reserve_exact(w * h);
+                    for y in 0..h {
+                        let row = &data[y * stride..y * stride + w * 4];
+                        out.extend(row.chunks_exact(4).map(|c| Color32::from_rgb(c[2], c[1], c[0])));
+                    }
+                    {
+                        let mut p = shp.preview.lock().unwrap();
+                        std::mem::swap(&mut p.pixels, &mut out);
+                        p.w = w;
+                        p.h = h;
+                        p.fresh = true;
+                    }
+                    // Solo se redibuja la ventana que muestra el video.
+                    let full = shp.full_preview.load(Ordering::Relaxed);
+                    // `request_repaint` siempre dibuja dos veces; con un plazo mínimo dibuja una.
+                    ctxp.request_repaint_after_for(Duration::from_millis(1), if full { tx_viewport() } else { ViewportId::ROOT });
+                    // Retraso interno: desde que el cuadro salió de la capturadora hasta que quedó
+                    // listo para dibujarse (incluye la copia).
                     if let (Some(pts), Some(now)) = (buf.pts(), pl.current_running_time()) {
                         if now >= pts {
                             lat_acc += (now - pts).nseconds() as f32 / 1e6;
@@ -355,40 +453,17 @@ fn run(cfg: &EngineConfig, be: Backend, sh: &Arc<Shared>, ctx: &eframe::egui::Co
                             }
                         }
                     }
-                    let Ok(info) = gst_video::VideoInfo::from_caps(caps) else { continue };
-                    let Ok(map) = buf.map_readable() else { continue };
-                    let (w, h) = (info.width() as usize, info.height() as usize);
-                    let stride = info.stride()[0] as usize;
-                    let data = map.as_slice();
-                    let fmt = info.format();
-                    let bgr = matches!(fmt, gst_video::VideoFormat::Bgra | gst_video::VideoFormat::Bgrx);
-                    let mut p = shp.preview.lock().unwrap();
-                    p.pixels.clear();
-                    p.pixels.reserve(w * h);
-                    for y in 0..h {
-                        let row = &data[y * stride..y * stride + w * 4];
-                        if bgr {
-                            p.pixels.extend(row.chunks_exact(4).map(|c| Color32::from_rgb(c[2], c[1], c[0])));
-                        } else {
-                            p.pixels.extend(row.chunks_exact(4).map(|c| Color32::from_rgb(c[0], c[1], c[2])));
-                        }
-                    }
-                    p.w = w;
-                    p.h = h;
-                    p.fresh = true;
-                    drop(p);
-                    ctxp.request_repaint();
                 }
             })
             .expect("hilo preview")
     });
 
-    let bus = pipeline.bus().expect("bus");
     let t0 = Instant::now();
     let mut fps_t = Instant::now();
     let mut last_frames = 0u64;
     let mut last_want = None;
-    let mut last_full = None;
+    let mut applied = None;
+    let mut pending = (preview_size(cfg.w, cfg.h), Instant::now());
     let mut res = Ok(());
 
     while !sh.stop.load(Ordering::Relaxed) {
@@ -402,37 +477,47 @@ fn run(cfg: &EngineConfig, be: Backend, sh: &Arc<Shared>, ctx: &eframe::egui::Co
         }
         let full = sh.full_preview.load(Ordering::Relaxed);
         let txs = sh.tx_size.load(Ordering::Relaxed);
-        let target = if full { fit_window(cfg.w, cfg.h, (txs >> 32) as u32, txs as u32) } else { preview_size(cfg.w, cfg.h, false) };
-        if last_full != Some((full, target)) {
+        let target = if full { fit_window(cfg.w, cfg.h, (txs >> 32) as u32, txs as u32) } else { preview_size(cfg.w, cfg.h) };
+        if pending.0 != target {
+            pending = (target, Instant::now());
+        }
+        // Mientras se arrastra el borde de la ventana no se renegocia: cada cambio de tamaño
+        // rehace los búferes de la GPU y corta el video. Se espera a que quede quieta.
+        let mode_changed = applied.is_none_or(|(f, _)| f != full);
+        if mode_changed || (applied != Some((full, target)) && pending.1.elapsed() >= Duration::from_millis(250)) {
             if let Some(c) = &pcaps {
                 let (pw, ph) = target;
                 c.set_property("caps", &preview_caps(pw, ph));
             }
-            // Panel: 30 fps bastan. Ventana de transmisión: todos los fps.
             if let Some(r) = &prate {
-                r.set_property("max-rate", if full { cfg.fps.max(1) as i32 } else { 30 });
+                r.set_property("max-rate", preview_rate(cfg.fps, full));
             }
-            last_full = Some((full, target));
+            applied = Some((full, target));
         }
 
         if let Some(msg) = bus.timed_pop_filtered(
             gst::ClockTime::from_mseconds(100),
-            &[gst::MessageType::Error, gst::MessageType::Eos, gst::MessageType::Warning],
+            &[gst::MessageType::Error, gst::MessageType::Eos, gst::MessageType::Warning, gst::MessageType::HaveContext],
         ) {
             use gst::MessageView;
             match msg.view() {
+                MessageView::HaveContext(m) => {
+                    let c = m.context();
+                    if c.context_type() == "gst.va.display.handle" {
+                        *VA_DISPLAY.lock().unwrap() = Some(c);
+                    }
+                }
                 MessageView::Error(e) => {
-                    let txt = format!(
-                        "{}{}",
-                        e.error(),
-                        e.src().map(|s| format!(" [{}]", s.name())).unwrap_or_default()
-                    );
-                    let early = t0.elapsed() < Duration::from_secs(4) && sh.frames.load(Ordering::Relaxed) < 10;
-                    res = Err(if early && can_fallback { txt } else { friendly(&txt) });
+                    *VA_DISPLAY.lock().unwrap() = None; // por si lo que falló fue la gráfica
+                    // Solo un fallo al arrancar se arregla con otro decodificador. Si se desconecta a
+                    // media sesión, reintentar solo tapaba el error verdadero.
+                    let early = t0.elapsed() < Duration::from_secs(4);
+                    let txt = error_text(e);
+                    res = Err(if early && !is_device_error(e) { Fail::Retry(txt) } else { Fail::Fatal(txt) });
                     break;
                 }
                 MessageView::Eos(_) => {
-                    res = Err("La capturadora dejó de mandar video.".into());
+                    res = Err(Fail::Fatal("La capturadora dejó de mandar video.".into()));
                     break;
                 }
                 MessageView::Warning(w) => {
@@ -442,25 +527,29 @@ fn run(cfg: &EngineConfig, be: Backend, sh: &Arc<Shared>, ctx: &eframe::egui::Co
             }
         }
 
-        if fps_t.elapsed() >= Duration::from_secs(1) {
+        let dt = fps_t.elapsed();
+        if dt >= Duration::from_secs(1) {
+            // Cuadros y tiempo se leen juntos: esperar el candado en medio falseaba los fps.
+            fps_t += dt;
             let n = sh.frames.load(Ordering::Relaxed);
             let mut st = sh.stats.lock().unwrap();
-            st.fps = (n - last_frames) as f32 / fps_t.elapsed().as_secs_f32();
-            st.frames = n;
+            st.fps = (n - last_frames) as f32 / dt.as_secs_f32();
+            if !want || n == last_frames {
+                st.latency_ms = None; // sin cuadros nuevos la última medida ya no vale
+            }
             if n == last_frames && t0.elapsed() > Duration::from_secs(2) {
                 st.note = Some("Sin señal (¿consola apagada o con HDCP activado?)".into());
             } else if st.note.as_deref().is_some_and(|x| x.starts_with("Sin señal")) {
                 st.note = None;
             }
             last_frames = n;
-            fps_t = Instant::now();
             drop(st);
-            ctx.request_repaint();
+            ctx.request_repaint_of(ViewportId::ROOT);
         }
     }
 
-    let _ = pipeline.set_state(gst::State::Null);
     quit.store(true, Ordering::Relaxed);
+    drop(guard);
     if let Some(t) = preview_thread {
         let _ = t.join();
     }
@@ -469,7 +558,9 @@ fn run(cfg: &EngineConfig, be: Backend, sh: &Arc<Shared>, ctx: &eframe::egui::Co
 
 fn friendly(e: &str) -> String {
     let l = e.to_lowercase();
-    if l.contains("busy") || l.contains("ocupado") {
+    if l.contains("[cam]") {
+        format!("Falló la cámara virtual. Prueba modo Compatible o vuelve a crearla. {e}")
+    } else if l.contains("busy") || l.contains("ocupado") {
         format!("La capturadora está ocupada por otra app (¿OBS o Discord la tienen abierta?). {e}")
     } else if l.contains("not-negotiated") || l.contains("negotiat") {
         format!("Formato no aceptado. Prueba otra resolución/fps, o modo Compatible. {e}")
@@ -488,7 +579,7 @@ mod tests {
             fourcc: *f,
             w: 1920,
             h: 1080,
-            fps: 60,
+            fps: Fps { num: 60000, den: 1001 },
             cam_out: cam.map(|m| ("/dev/video42".into(), m)),
             decoder: DecoderPref::Auto,
         }
@@ -505,10 +596,17 @@ mod tests {
                 }
             }
         }
-        assert_eq!(preview_size(1920, 1080, false), (960, 540));
-        assert_eq!(preview_size(1920, 1080, true), (1920, 1080));
+        assert_eq!(preview_size(1920, 1080), (960, 540));
         assert_eq!(fit_window(1920, 1080, 1280, 900), (1280, 720));
         assert_eq!(fit_window(1920, 1080, 3000, 2000), (1920, 1080));
+        // Conserva la proporción en cualquier tamaño de ventana.
+        for ww in (200..1900).step_by(37) {
+            let (w, h) = fit_window(1920, 1080, ww, 2000);
+            assert!((w as f32 / h as f32 - 16.0 / 9.0).abs() < 0.04, "{w}x{h}");
+        }
+        assert_eq!(cfg(b"MJPG", None).fps.round(), 60);
+        assert_eq!(preview_rate(Fps { num: 30000, den: 1001 }, false), i32::MAX);
+        assert_eq!(preview_rate(Fps { num: 60, den: 1 }, false), 30);
     }
 }
 
@@ -517,14 +615,15 @@ mod e2e {
     use super::*;
     /// Corre el pipeline real cambiando solo la fuente (videotestsrc) y el sink de la cámara (fakesink).
     #[test]
-    fn cpu_pipeline_runs() {
+    fn pipeline_runs() {
         gst::init().unwrap();
+        for be in available_backends() {
         for (f, cam) in [(b"MJPG", Some(CamMode::Compatible)), (b"MJPG", Some(CamMode::Ligero)), (b"YUYV", None)] {
             let cfg = EngineConfig {
-                input: "/dev/video0".into(), fourcc: *f, w: 1280, h: 720, fps: 60,
+                input: "/dev/video0".into(), fourcc: *f, w: 1280, h: 720, fps: Fps { num: 60, den: 1 },
                 cam_out: cam.map(|m| ("/dev/video42".into(), m)), decoder: DecoderPref::Cpu,
             };
-            let mut d = build_desc(&cfg, Backend::Cpu, true);
+            let mut d = build_desc(&cfg, be, true);
             let src = if f == b"MJPG" {
                 "videotestsrc name=cap is-live=true do-timestamp=true ! video/x-raw,width=1280,height=720,framerate=60/1 ! jpegenc quality=85 ! image/jpeg,width=1280,height=720,framerate=60/1"
             } else {
@@ -532,7 +631,7 @@ mod e2e {
             };
             let cut = d.find("! tee name=st").unwrap();
             d = format!("{src} {}", &d[cut..]);
-            d = d.replace("v4l2sink device=\"/dev/video42\"", "fakesink");
+            d = d.replace("v4l2sink name=cam device=\"/dev/video42\"", "fakesink");
             let p = gst::parse::launch(&d).unwrap().downcast::<gst::Pipeline>().unwrap();
             let sink = p.by_name("prev").unwrap().downcast::<gst_app::AppSink>().unwrap();
             p.set_state(gst::State::Playing).unwrap();
@@ -549,8 +648,9 @@ mod e2e {
                 }
             }
             p.set_state(gst::State::Null).unwrap();
-            eprintln!("{} cam={:?}: {n} cuadros preview en 2 s, retraso {lat:.1} ms", String::from_utf8_lossy(f), cam);
+            eprintln!("{be:?} {} cam={:?}: {n} cuadros preview en 2 s, retraso {lat:.1} ms", String::from_utf8_lossy(f), cam);
             assert!(n > 30, "muy pocos cuadros: {n}");
+        }
         }
     }
 }

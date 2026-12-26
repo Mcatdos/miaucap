@@ -8,12 +8,27 @@ use v4l::prelude::*;
 use v4l::video::Capture;
 use v4l::FourCC;
 
+/// Cuadros por segundo exactos (p. ej. 60000/1001 = 59.94). Redondearlos hacía que GStreamer
+/// rechazara el formato en capturadoras que no dan un número entero.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Fps {
+    pub num: u32,
+    pub den: u32,
+}
+
+impl Fps {
+    /// Valor redondeado: es lo que se muestra y se guarda en la configuración.
+    pub fn round(self) -> u32 {
+        (self.num as f32 / self.den.max(1) as f32).round() as u32
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Mode {
     pub fourcc: [u8; 4],
     pub w: u32,
     pub h: u32,
-    pub fps: Vec<u32>,
+    pub fps: Vec<Fps>,
 }
 
 impl Mode {
@@ -63,7 +78,17 @@ pub fn list_capture() -> Vec<CaptureDev> {
             for s in sizes {
                 let discretes: Vec<_> = match s.size {
                     FrameSizeEnum::Discrete(d) => vec![d],
-                    FrameSizeEnum::Stepwise(_) => s.size.to_discrete().into_iter().collect(),
+                    // `to_discrete()` generaría todas las combinaciones posibles (millones con paso de 1 px).
+                    FrameSizeEnum::Stepwise(r) => [(3840, 2160), (2560, 1440), (1920, 1080), (1600, 900), (1280, 720), (960, 540), (640, 360)]
+                        .into_iter()
+                        .filter(|&(w, h)| {
+                            (r.min_width..=r.max_width).contains(&w)
+                                && (r.min_height..=r.max_height).contains(&h)
+                                && (w - r.min_width) % r.step_width.max(1) == 0
+                                && (h - r.min_height) % r.step_height.max(1) == 0
+                        })
+                        .map(|(width, height)| v4l::framesize::Discrete { width, height })
+                        .collect(),
                 };
                 for d in discretes {
                     let mut fps = Vec::new();
@@ -71,8 +96,8 @@ pub fn list_capture() -> Vec<CaptureDev> {
                         for i in ints {
                             if let FrameIntervalEnum::Discrete(fr) = i.interval {
                                 if fr.numerator > 0 {
-                                    let v = (fr.denominator as f32 / fr.numerator as f32).round() as u32;
-                                    if v > 0 && !fps.contains(&v) {
+                                    let v = Fps { num: fr.denominator, den: fr.numerator };
+                                    if v.round() > 0 && !fps.iter().any(|f: &Fps| f.round() == v.round()) {
                                         fps.push(v);
                                     }
                                 }
@@ -80,9 +105,9 @@ pub fn list_capture() -> Vec<CaptureDev> {
                         }
                     }
                     if fps.is_empty() {
-                        fps.push(30);
+                        fps.push(Fps { num: 30, den: 1 });
                     }
-                    fps.sort_unstable_by(|a, b| b.cmp(a));
+                    fps.sort_unstable_by_key(|f| std::cmp::Reverse(f.round()));
                     modes.push(Mode { fourcc: f.fourcc.repr, w: d.width, h: d.height, fps });
                 }
             }

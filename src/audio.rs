@@ -1,7 +1,11 @@
 //! Ruteo de audio con PipeWire (vía pactl / pipewire-pulse). No procesamos audio nosotros:
 //! PipeWire lo mueve directamente, así la app casi no gasta CPU.
 
-use std::process::Command;
+use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct Source {
@@ -132,33 +136,105 @@ pub fn set_source_volume(name: &str, pct: u32) {
     let _ = pactl(&["set-source-volume", name, &format!("{pct}%")]);
 }
 
+/// Volumen actual de la fuente, en %.
+pub fn source_volume(name: &str) -> Option<u32> {
+    // "Volume: front-left: 65536 / 100% / 0.00 dB, …"
+    pactl(&["get-source-volume", name]).ok()?.split_whitespace().find_map(|w| w.strip_suffix('%')?.parse().ok())
+}
+
 /// Vigila el micrófono predeterminado del sistema. Si PipeWire elige la capturadora como
 /// micrófono (pasa al reconectar el micro), lo regresa al último micrófono real que tenías.
 /// Así Discord nunca manda el audio del juego como si fuera tu voz.
-pub fn spawn_default_source_guard() -> std::sync::Arc<std::sync::Mutex<String>> {
-    let capture = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let c = capture.clone();
-    std::thread::Builder::new()
-        .name("miaucap-micguard".into())
-        .spawn(move || {
-            let mut last_good = String::new();
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let cap = c.lock().unwrap().clone();
-                let Ok(def) = pactl(&["get-default-source"]) else { continue };
-                let bad = def.contains(TAG) || def.ends_with(".monitor") || (!cap.is_empty() && def == cap);
-                if !bad {
-                    last_good = def;
-                } else if !last_good.is_empty() && last_good != def {
-                    let _ = pactl(&["set-default-source", &last_good]);
-                } else if !cap.is_empty() {
-                    // No conocemos tu micro aún: elige cualquier entrada real que no sea la capturadora.
-                    if let Some(s) = list_sources().into_iter().find(|s| s.name != cap) {
-                        let _ = pactl(&["set-default-source", &s.name]);
-                    }
+///
+/// Escucha los avisos de `pactl subscribe`; antes lanzaba un proceso cada 2 s para siempre.
+#[derive(Default)]
+pub struct MicGuard {
+    /// (fuente de la capturadora, último micrófono bueno)
+    state: Mutex<(String, String)>,
+}
+
+impl MicGuard {
+    pub fn spawn() -> Arc<Self> {
+        let guard = Arc::new(Self::default());
+        let g = guard.clone();
+        std::thread::Builder::new()
+            .name("miaucap-micguard".into())
+            .spawn(move || {
+                loop {
+                    g.watch();
+                    // PipeWire se reinició o falta pactl: reintentar con calma.
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+            })
+            .expect("hilo micguard");
+        guard
+    }
+
+    pub fn set_capture(&self, source: &str) {
+        self.state.lock().unwrap().0 = source.to_string();
+        self.check();
+    }
+
+    fn watch(&self) {
+        let mut cmd = Command::new("pactl");
+        cmd.arg("subscribe").env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // Si la app muere de golpe, que el hijo no quede huérfano.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        let Ok(mut child) = cmd.spawn() else { return };
+        self.check();
+        if let Some(out) = child.stdout.take() {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if is_default_change(&line) {
+                    self.check();
                 }
             }
-        })
-        .expect("hilo micguard");
-    capture
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn check(&self) {
+        let Ok(def) = pactl(&["get-default-source"]) else { return };
+        let mut st = self.state.lock().unwrap();
+        let (cap, last_good) = &mut *st;
+        let bad = def.contains(TAG) || def.ends_with(".monitor") || (!cap.is_empty() && def == *cap);
+        if !bad {
+            *last_good = def;
+            return;
+        }
+        if cap.is_empty() && last_good.is_empty() {
+            return;
+        }
+        // El último micro bueno si sigue conectado; si no, cualquier entrada real que no sea la capturadora.
+        let sources = list_sources();
+        let pick = sources.iter().find(|s| s.name == *last_good).or_else(|| sources.iter().find(|s| s.name != *cap));
+        if let Some(s) = pick.filter(|s| s.name != def && s.name != *cap) {
+            let _ = pactl(&["set-default-source", &s.name]);
+        }
+    }
+}
+
+/// Avisos que pueden significar que cambió el micrófono predeterminado.
+/// Se ignoran los de clientes: cada `pactl` que lanzamos genera uno y haría un ciclo.
+fn is_default_change(line: &str) -> bool {
+    line.contains(" on server") || (line.contains(" on source #") && !line.contains("'change'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eventos_del_vigilante() {
+        assert!(is_default_change("Event 'change' on server #4294967295"));
+        assert!(is_default_change("Event 'remove' on source #58"));
+        assert!(!is_default_change("Event 'change' on source #58"));
+        assert!(!is_default_change("Event 'new' on client #900"));
+        assert!(!is_default_change("Event 'new' on source-output #12"));
+    }
 }
